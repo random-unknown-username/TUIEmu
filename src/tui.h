@@ -44,6 +44,7 @@ typedef struct {
     int kitty_id;             /* increment on every re-upload */
     uint32_t psx, psy;        /* terminal size in pixels (0 = unknown) */
     int cellw, cellh;         /* terminal cell size in pixels */
+    int image_col, image_row;  /* origin for kitty/sixel images, 0-based */
     uint8_t *kprev;           /* last transmitted framebuffer, for diffing */
     uint32_t kprev_n;
     int sixel;                /* terminal announced sixel graphics (DA1) */

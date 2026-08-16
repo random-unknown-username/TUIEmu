@@ -4,6 +4,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <math.h>
 #include <time.h>
 #include <unistd.h>
 #include <dirent.h>
@@ -99,7 +100,10 @@ static void gb_apply_joy(void *ctx, uint8_t j) {
 
 static void dump_ansi(FILE *o, const FBuf *fb, int truecolor) {
     static Cell tmp[256 * 120];
-    int cw = fb->w / 2, ch = fb->h / 2;
+    /* Match the interactive half-block geometry: one source column per
+     * cell, two source rows per cell.  The old dump threw away half the
+     * horizontal detail before it ever reached the terminal/file. */
+    int cw = fb->w, ch = (fb->h + 1) / 2;
     fb_downscale(fb, tmp, cw, ch);
     for (int y = 0; y < ch; y++) {
         for (int x = 0; x < cw; x++) {
@@ -139,24 +143,130 @@ static const char *mode_chip(int m) {
     }
 }
 
-/* status footer: bright key names against dim labels */
+static int tui_cell_w(const Tui *t) { return t->cellw > 0 ? t->cellw : 8; }
+static int tui_cell_h(const Tui *t) { return t->cellh > 0 ? t->cellh : 16; }
+
+/* Text modes have a terminal cell that is roughly twice as tall as it is
+ * wide.  Both renderers therefore expose one source-pixel column per cell
+ * and two source-pixel rows per cell at native fit; quadrant glyphs use their
+ * extra horizontal sub-quadrants to keep adjacent colours sharp. */
+static void fit_text_grid(const Tui *t, int src_w, int src_h,
+                          int zoom, int *out_w, int *out_h) {
+    int avail_w = t->cols - 2;
+    int avail_h = t->rows - 3;
+    if (avail_w < 1) avail_w = 1;
+    if (avail_h < 1) avail_h = 1;
+
+    if (zoom > 0) {
+        *out_w = src_w * zoom;
+        *out_h = (src_h * zoom + 1) / 2;
+    } else {
+        double logical_w = src_w;
+        double logical_h = src_h / 2.0;
+        double scale_w = avail_w / logical_w;
+        double scale_h = avail_h / logical_h;
+        double scale = scale_w < scale_h ? scale_w : scale_h;
+        *out_w = (int)(logical_w * scale + 0.5);
+        *out_h = (int)(logical_h * scale + 0.5);
+    }
+
+    if (*out_w < 1) *out_w = 1;
+    if (*out_h < 1) *out_h = 1;
+    if (*out_w > avail_w) *out_w = avail_w;
+    if (*out_h > avail_h) *out_h = avail_h;
+    /* A pathological giant terminal should not turn a 60 Hz text renderer
+     * into an unbounded allocation/output stream.  This still gives a lot
+     * more detail than the old 128x120 ceiling. */
+    if (*out_w > 800) *out_w = 800;
+    if (*out_h > 400) *out_h = 400;
+}
+
+static int text_zoom_fits(const Tui *t, int src_w, int src_h, int zoom) {
+    int w, h;
+    w = src_w * zoom;
+    h = (src_h * zoom + 1) / 2;
+    return w <= t->cols - 2 && h <= t->rows - 3;
+}
+
+static int raster_zoom_fits(const Tui *t, int src_w, int src_h, int zoom) {
+    long area_w = (long)t->cols * tui_cell_w(t);
+    long area_h = (long)(t->rows - 1) * tui_cell_h(t);
+    if (area_w < 1) area_w = 1;
+    if (area_h < 1) area_h = 1;
+    return (long)src_w * zoom <= area_w && (long)src_h * zoom <= area_h;
+}
+
+/* Return an aspect-correct raster size and its cell-aligned origin.  Kitty
+ * and sixel are real-pixel modes, so fit against the terminal's pixel grid;
+ * never stretch a 160x144 GB frame into a 256x240 NES rectangle. */
+static void fit_raster(const Tui *t, int src_w, int src_h, int zoom,
+                       int *px_w, int *px_h, int *col, int *row) {
+    int cw = tui_cell_w(t), ch = tui_cell_h(t);
+    int area_cols = t->cols > 0 ? t->cols : 1;
+    int area_rows = t->rows > 1 ? t->rows - 1 : 1;
+    long area_w = (long)area_cols * cw;
+    long area_h = (long)area_rows * ch;
+
+    if (zoom > 0) {
+        *px_w = src_w * zoom;
+        *px_h = src_h * zoom;
+    } else {
+        double scale_w = (double)area_w / src_w;
+        double scale_h = (double)area_h / src_h;
+        double scale = scale_w < scale_h ? scale_w : scale_h;
+        *px_w = (int)(src_w * scale + 0.5);
+        *px_h = (int)(src_h * scale + 0.5);
+    }
+    if (*px_w < 1) *px_w = 1;
+    if (*px_h < 1) *px_h = 1;
+
+    int used_cols = (*px_w + cw - 1) / cw;
+    int used_rows = (*px_h + ch - 1) / ch;
+    if (used_cols > area_cols) used_cols = area_cols;
+    if (used_rows > area_rows) used_rows = area_rows;
+    *col = (area_cols - used_cols) / 2;
+    *row = (area_rows - used_rows) / 2;
+}
+
+/* status footer: bright key names against dim labels, with compact variants
+ * so the controls never wrap into the playfield on a normal laptop window. */
 static void make_foot(char *b, size_t n, const Tui *t, int paused, int zoom) {
-    const char *mname = mname_of(t->mode);
     const char *zname = zname_of(zoom);
-    snprintf(b, n,
-             "%s  %s %s%s  \033[38;2;190;205;235m│  "
-             "\033[38;2;190;205;235m\u2191\u2193\u2190\u2192/WASD\033[38;2;120;140;170m move   "
-             "\033[38;2;190;205;235mQ\033[38;2;120;140;170m=A   "
-             "\033[38;2;190;205;235mE\033[38;2;120;140;170m=B   "
-             "\033[38;2;190;205;235mEnter\033[38;2;120;140;170m:Start   "
-             "\033[38;2;190;205;235mTab\033[38;2;120;140;170m:Select   "
-             "\033[38;2;190;205;235mO\033[38;2;120;140;170m zoom(%d)   "
-             "\033[38;2;190;205;235mM\033[38;2;120;140;170m mode   "
-             "\033[38;2;190;205;235mP\033[38;2;120;140;170m pause   "
-             "\033[38;2;190;205;235mESC\033[38;2;120;140;170m quit\033[38;2;140;155;185m",
-             mode_chip(t->mode), mname, zname,
-             paused ? " \033[38;2;255;120;120m[PAUSED]\033[38;2;140;155;185m" : "",
-             zoom);
+    const char *pause = paused ? "  \033[38;2;255;120;120m[PAUSED]" : "";
+    if (t->cols >= 170) {
+        snprintf(b, n,
+                 "%s  \033[38;2;235;240;255m%s\033[38;2;140;155;185m %s%s"
+                 "  \033[38;2;90;100;130m│  \033[38;2;190;205;235m"
+                 "↑↓←→/WASD\033[38;2;120;140;170m move   "
+                 "\033[38;2;190;205;235mQ/E\033[38;2;120;140;170m A/B   "
+                 "\033[38;2;190;205;235mEnter\033[38;2;120;140;170m start   "
+                 "\033[38;2;190;205;235mTab\033[38;2;120;140;170m select   "
+                 "\033[38;2;190;205;235mO\033[38;2;120;140;170m zoom   "
+                 "\033[38;2;190;205;235mM\033[38;2;120;140;170m mode   "
+                 "\033[38;2;190;205;235mP\033[38;2;120;140;170m pause   "
+                 "\033[38;2;190;205;235mESC\033[38;2;120;140;170m quit",
+                 mode_chip(t->mode), mname_of(t->mode), zname, pause);
+    } else if (t->cols >= 86) {
+        snprintf(b, n,
+                 "%s  \033[38;2;235;240;255m%s\033[38;2;140;155;185m %s%s"
+                 "  \033[38;2;90;100;130m│  \033[38;2;190;205;235m"
+                 "↑↓←→/WASD\033[38;2;120;140;170m move   "
+                 "\033[38;2;190;205;235mQ/E\033[38;2;120;140;170m A/B   "
+                 "\033[38;2;190;205;235mEnter\033[38;2;120;140;170m start   "
+                 "\033[38;2;190;205;235mM\033[38;2;120;140;170m mode   "
+                 "\033[38;2;190;205;235mP\033[38;2;120;140;170m pause   "
+                 "\033[38;2;190;205;235mESC\033[38;2;120;140;170m quit",
+                 mode_chip(t->mode), mname_of(t->mode), zname, pause);
+    } else {
+        snprintf(b, n,
+                 "%s %s%s  \033[38;2;90;100;130m│  "
+                 "\033[38;2;190;205;235m↑↓←→\033[38;2;120;140;170m move  "
+                 "\033[38;2;190;205;235mQ/E\033[38;2;120;140;170m A/B  "
+                 "\033[38;2;190;205;235mEnter\033[38;2;120;140;170m start  "
+                 "\033[38;2;190;205;235mM/P/O\033[38;2;120;140;170m UI  "
+                 "\033[38;2;190;205;235mESC\033[38;2;120;140;170m quit",
+                 mode_chip(t->mode), zname, pause);
+    }
 }
 
 /* centered inverse-video pill over the playfield */
@@ -228,26 +338,17 @@ static int interactive(const Engine *e, FBuf *fb, void *ctx, const char *sname,
              * 4->3, 3->2, 2->1, 1->0(fit). A zoom level is only offered if
              * it fits the terminal 1:1 (no cropping, no distortion);
              * otherwise wrap straight back to fit mode. The fit test uses
-             * each mode's own cell grid (quadrants are 2x2 source pixels,
-             * sixel rows are 6 source pixels tall, kitty is sized in
-             * terminal pixels). Framed modes (half-block/quadrant) play
-             * inside the window frame: cols-2 x rows-3. */
+             * each mode's own cell grid and raster modes use terminal pixel
+             * dimensions. Framed modes (half-block/quadrant) play inside
+             * the window frame: cols-2 x rows-3. */
             static const int zoom_next[5] = { 4, 0, 1, 2, 3 };
             int cand = zoom_next[zoom];
             if (cand > 0) {
-                long c = (long)e->w * cand;
-                long r = (long)e->h * cand;
-                if (tui.mode == GMODE_QUAD) { c = (c + 1) / 2; r = (r + 1) / 2; }
-                else if (tui.mode == GMODE_SIXEL) { r = (r + 5) / 6; }
                 if (tui.mode == GMODE_HALF || tui.mode == GMODE_QUAD) {
-                    if (c > tui.cols - 2 || r > tui.rows - 3) cand = 0;
-                } else if (c > tui.cols || r > tui.rows - 1) {
+                    if (!text_zoom_fits(&tui, e->w, e->h, cand))
+                        cand = 0;
+                } else if (!raster_zoom_fits(&tui, e->w, e->h, cand)) {
                     cand = 0;
-                }
-                if (cand > 0 && tui.mode == GMODE_KITTY) {
-                    long aw = (long)tui.cols * tui.cellw;
-                    long ah = (long)(tui.rows - 1) * tui.cellh;
-                    if ((long)e->w * cand > aw || (long)e->h * cand > ah) cand = 0;
                 }
             }
             zoom = cand;
@@ -282,76 +383,23 @@ static int interactive(const Engine *e, FBuf *fb, void *ctx, const char *sname,
 
         int minrows = (tui.mode == GMODE_KITTY || tui.mode == GMODE_SIXEL) ? 2 : 3;
         if (tui.rows > minrows) {
-            int avail_h = (tui.mode == GMODE_HALF || tui.mode == GMODE_QUAD)
-                        ? tui.rows - 3 : tui.rows - 1;
-            int avail_w = (tui.mode == GMODE_HALF || tui.mode == GMODE_QUAD)
-                        ? tui.cols - 2 : tui.cols;
-            if (avail_h < 1) avail_h = 1;
-            if (avail_w < 1) avail_w = 1;
-            char foot[384];
+            char foot[768];
 
-            if (tui.mode == GMODE_KITTY) {
-                /* the frame is uploaded at native resolution; the terminal
-                 * scales it to the placement size in pixels */
-                long aw = (long)avail_w * tui.cellw;
-                long ah = (long)avail_h * tui.cellh;
-                int pxw = zoom > 0 ? (int)((long)e->w * zoom) : (int)aw;
-                int pxh = zoom > 0 ? (int)((long)e->h * zoom) : (int)ah;
-                if (pxw < 1) pxw = 1;
-                if (pxh < 1) pxh = 1;
+            if (tui.mode == GMODE_KITTY || tui.mode == GMODE_SIXEL) {
+                int pxw, pxh, image_col, image_row;
+                fit_raster(&tui, e->w, e->h, zoom,
+                           &pxw, &pxh, &image_col, &image_row);
+                tui.image_col = image_col;
+                tui.image_row = image_row;
                 make_foot(foot, sizeof foot, &tui, paused, zoom);
-                tui_blit_kitty(&tui, fb, pxw, pxh, foot);
-            } else if (tui.mode == GMODE_SIXEL) {
-                /* the raster is uploaded at native resolution; the terminal
-                 * scales it to its own pixel grid */
-                int pxw = zoom > 0 ? (int)((long)e->w * zoom) : fb->w;
-                int pxh = zoom > 0 ? (int)((long)e->h * zoom) : fb->h;
-                if (pxw < 1) pxw = 1;
-                if (pxh < 1) pxh = 1;
-                make_foot(foot, sizeof foot, &tui, paused, zoom);
-                tui_blit_sixel(&tui, fb, pxw, pxh, foot);
+                if (tui.mode == GMODE_KITTY)
+                    tui_blit_kitty(&tui, fb, pxw, pxh, foot);
+                else
+                    tui_blit_sixel(&tui, fb, pxw, pxh, foot);
             } else {
                 int want_w, want_h;
-                if (zoom > 0) {
-                    /* integer zoom: replicate source pixels 1:1 across each
-                     * mode's own grid (half-block 1x2 px, quadrants 2x2) */
-                    want_w = (int)((long)e->w * zoom);
-                    want_h = (int)((long)e->h * zoom);
-                    if (tui.mode == GMODE_QUAD) {
-                        want_w = (want_w + 1) / 2;
-                        want_h = (want_h + 1) / 2;
-                    }
-                } else if (tui.mode == GMODE_QUAD) {
-                    /* quadrant cells hold 2x2 source pixels; fit never goes
-                     * below one source pixel per sub-quadrant (1-px features
-                     * would land inside cells and smear), cap at the native
-                     * grid (w/2 x h/2) and center the rest */
-                    want_h = avail_h;
-                    int maxh = fb->h / 2;
-                    if (want_h > maxh) want_h = maxh;
-                    int lvl = want_h * 2;
-                    want_w = avail_w;
-                    if (lvl < want_w) want_w = lvl;
-                    int maxw = fb->w / 2;
-                    if (want_w > maxw) want_w = maxw;
-                } else {
-                    /* half-block cells are built from 2x2 source pixels;
-                     * sampling finer than that makes 1-px features (black
-                     * borders) land inside cells and pepper the render with
-                     * black holes. Fit never goes below 2 source px per
-                     * cell - cap at the native half-block grid (w/2 x h/2)
-                     * and center the rest. */
-                    want_h = avail_h;
-                    int maxh = fb->h / 2;
-                    if (want_h > maxh) want_h = maxh;
-                    int lvl = want_h * 2;
-                    want_w = avail_w;
-                    if (lvl < want_w) want_w = lvl;
-                    int maxw = fb->w / 2;
-                    if (want_w > maxw) want_w = maxw;
-                }
-                if (want_w > 800) want_w = 800;
-                if (want_h > 400) want_h = 400;
+                fit_text_grid(&tui, e->w, e->h, zoom,
+                              &want_w, &want_h);
                 if (tui.mode == GMODE_QUAD) {
                     if (want_w != qw || want_h != qh) {
                         free(qgrid);
@@ -420,57 +468,130 @@ static int cmp_roms(const void *a, const void *b) {
     return strcasecmp(((const RomSel *)a)->name, ((const RomSel *)b)->name);
 }
 
+static void launcher_box(int x, int y, int w, int h) {
+    if (w < 4 || h < 3) return;
+    fputs("\033[38;2;68;82;116m", stdout);
+    printf("\033[%d;%dH\xE2\x95\xad", y, x);
+    for (int i = 0; i < w - 2; i++) fputs("\xE2\x94\x80", stdout);
+    fputs("\xE2\x95\xae", stdout);
+    for (int r = 1; r < h - 1; r++) {
+        printf("\033[%d;%dH\xE2\x94\x82\033[%d;%dH\xE2\x94\x82",
+               y + r, x, y + r, x + w - 1);
+    }
+    printf("\033[%d;%dH\xE2\x95\xb0", y + h - 1, x);
+    for (int i = 0; i < w - 2; i++) fputs("\xE2\x94\x80", stdout);
+    fputs("\xE2\x95\xaf\033[0m", stdout);
+}
+
 static void launcher_render(const Tui *t, int n, const RomSel *roms,
                             int core, int cur, int top, int vis) {
-    char tmp[1024];
+    int width = t->cols > 0 ? t->cols : 80;
+    int height = t->rows > 0 ? t->rows : 24;
+    int panel_y = 4;
+    int panel_h = height - panel_y - 2;
+    if (panel_h < 3) panel_h = 3;
 
-    fputs("\033[H\033[0m", stdout);
+    fputs("\033[H\033[2J\033[0m", stdout);
+    for (int row = 1; row <= height; row++)
+        printf("\033[%d;1H\033[48;2;11;14;27m\033[K", row);
 
-    /* title bar */
-    fputs("\033[48;2;24;20;40m\033[38;2;255;214;130m\033[K"
-          "  TUIEmu - NES + Game Boy terminal emulator\033[0m\n", stdout);
-    fputs("\033[38;2;150;165;205m  hold keys to auto-repeat like a real pad    "
-          "(arrows: core)\033[0m\n", stdout);
+    /* launch header */
+    fputs("\033[1;1H\033[48;2;18;22;42m\033[38;2;255;214;130m\033[1m  TUI", stdout);
+    fputs("\033[38;2;120;224;226mEmu\033[0m\033[48;2;18;22;42m", stdout);
+    fputs("  \033[38;2;170;184;220m// TERMINAL ARCADE", stdout);
+    fputs("\033[0m\033[48;2;18;22;42m\033[K", stdout);
+    fputs("\033[2;1H\033[38;2;105;122;164m  PICK A CARTRIDGE  ·  pixel-perfect fit", stdout);
 
-    /* core pills */
     static const char *cores[3] = { "AUTO", "NES", "GB" };
-    fputs("  core: ", stdout);
+    printf("\033[%d;%dH\033[38;2;105;122;164mcore ", width >= 65 ? 2 : 3,
+           width >= 65 ? 65 : 3);
     for (int i = 0; i < 3; i++) {
         if (i == core)
-            snprintf(tmp, sizeof tmp,
-                     "\033[48;2;70;110;230m\033[38;2;16;18;34m %s \033[0m", cores[i]);
+            printf("\033[48;2;76;116;222m\033[38;2;247;250;255m %s ", cores[i]);
         else
-            snprintf(tmp, sizeof tmp, "\033[38;2;150;170;210m %s \033[0m", cores[i]);
-        fputs(tmp, stdout);
-        fputs("  ", stdout);
+            printf("\033[38;2;145;163;202m %s ", cores[i]);
+        fputs("\033[0m\033[48;2;11;14;27m ", stdout);
     }
-    fputs("\033[38;2;120;135;170m(arrows change core)\033[0m\n", stdout);
 
-    /* list */
-    fputs("\033[38;2;120;200;255m\033[1m  ROMs\033[0m\n", stdout);
+    int left_x = 2;
+    int left_w = width >= 104 ? 58 : width - 4;
+    if (left_w > width - 4) left_w = width - 4;
+    if (left_w < 4) left_w = 4;
+    int right_x = left_x + left_w + 3;
+    int right_w = width - right_x - 1;
+    if (right_w < 28) right_w = 0;
+
+    launcher_box(left_x, panel_y, left_w, panel_h);
+    if (right_w >= 28)
+        launcher_box(right_x, panel_y, right_w, panel_h);
+
+    int inner_x = left_x + 2;
+    int inner_w = left_w - 4;
+    printf("\033[%d;%dH\033[38;2;117;206;255m\033[1mROM LIBRARY", panel_y + 1, inner_x);
+    printf("\033[0m\033[38;2;75;91;124m  %d found", n);
+
+    int shown = panel_h - 3;
+    if (shown < 1) shown = 1;
+    if (vis > shown) vis = shown;
     if (n == 0) {
-        fputs("\033[38;2;130;120;110m  no .nes/.gb/.gbc in roms/ (or $TUEMU_ROMS)\n"
-              "  run 'tuemu <rom>' to play a file directly\033[0m\n", stdout);
+        printf("\033[%d;%dH\033[38;2;177;160;150mNo cartridges found.", panel_y + 3, inner_x);
+        printf("\033[%d;%dH\033[38;2;120;137;170mDrop .nes/.gb files in roms/.",
+               panel_y + 4, inner_x);
     } else {
-        for (int i = top; i < n && i < top + vis; i++) {
+        int name_w = inner_w - 18;
+        if (name_w < 8) name_w = 8;
+        for (int slot = 0; slot < shown; slot++) {
+            int i = top + slot;
+            if (i >= n) break;
             const char *tag = roms[i].sys == SYS_NES ? "NES" : "GB";
+            char line[192];
             if (i == cur)
-                snprintf(tmp, sizeof tmp,
-                         "\033[48;2;52;84;180m\033[38;2;255;255;255m \033[K> %-24s "
-                         "(%s, %ldK)\033[0m\n",
-                         roms[i].name, tag, roms[i].size / 1024);
+                snprintf(line, sizeof line, "> %-*.*s  %-3s %4ldK",
+                         name_w, name_w, roms[i].name, tag, roms[i].size / 1024);
             else
-                snprintf(tmp, sizeof tmp,
-                         "\033[38;2;190;200;230m   %-24s\033[38;2;110;130;170m (%s)\033[0m\n",
-                         roms[i].name, tag);
-            fputs(tmp, stdout);
+                snprintf(line, sizeof line, "  %-*.*s  %-3s %4ldK",
+                         name_w, name_w, roms[i].name, tag, roms[i].size / 1024);
+            printf("\033[%d;%dH\033[48;2;%d;%d;%dm\033[38;2;%d;%d;%dm%-*.*s\033[0m",
+                   panel_y + 2 + slot, inner_x,
+                   i == cur ? 43 : 11, i == cur ? 64 : 14, i == cur ? 126 : 27,
+                   i == cur ? 255 : 184, i == cur ? 255 : 199, i == cur ? 255 : 221,
+                   inner_w, inner_w, line);
         }
     }
 
-    /* footer */
-    snprintf(tmp, sizeof tmp, "%d;1H\033[38;2;140;155;185m\033[48;2;16;16;28m %d rom  "
-             "up/down select   enter play   q quit  \033[K", t->rows, n);
-    fputs(tmp, stdout);
+    if (right_w >= 28) {
+        int x = right_x + 2;
+        int selected = n > 0 ? cur : -1;
+        printf("\033[%d;%dH\033[38;2;255;193;109m\033[1mCARTRIDGE STATUS", panel_y + 1, x);
+        if (selected >= 0) {
+            const RomSel *r = &roms[selected];
+            const char *tag = r->sys == SYS_NES ? "NINTENDO ENTERTAINMENT SYSTEM" : "GAME BOY";
+            printf("\033[%d;%dH\033[38;2;235;240;255m%s", panel_y + 3, x, r->name);
+            printf("\033[%d;%dH\033[38;2;128;150;190m%s", panel_y + 4, x, tag);
+            printf("\033[%d;%dH\033[38;2;128;150;190m%ld KB  ·  %s core",
+                   panel_y + 6, x, r->size / 1024, cores[core]);
+            printf("\033[%d;%dH\033[38;2;90;105;143mVIDEO", panel_y + 8, x);
+            fputs("\033[38;2;99;224;191m  ● READY", stdout);
+            printf("\033[%d;%dH\033[38;2;90;105;143mINPUT", panel_y + 10, x);
+            fputs("\033[38;2;99;224;191m  ● LIVE", stdout);
+            printf("\033[%d;%dH\033[38;2;90;105;143mOUTPUT", panel_y + 12, x);
+            fputs("\033[38;2;99;224;191m  ● FIT + TRUECOLOR", stdout);
+        } else {
+            printf("\033[%d;%dH\033[38;2;128;150;190mWaiting for a ROM...", panel_y + 3, x);
+        }
+        printf("\033[%d;%dH\033[38;2;90;105;143mCONTROLS", panel_y + panel_h - 6, x);
+        printf("\033[%d;%dH\033[38;2;190;205;235m↑↓  select", panel_y + panel_h - 5, x);
+        printf("\033[%d;%dH\033[38;2;190;205;235mEnter  launch", panel_y + panel_h - 4, x);
+        printf("\033[%d;%dH\033[38;2;190;205;235m←→  core", panel_y + panel_h - 3, x);
+    }
+
+    printf("\033[%d;1H\033[0m\033[48;2;18;22;42m\033[38;2;140;157;194m %d ROM%s  ",
+           height, n, n == 1 ? "" : "S");
+    if (width >= 92)
+        fputs("↑↓ select   Enter launch   ←→ core   Tab next   Q / ESC quit", stdout);
+    else
+        fputs("↑↓ select   Enter launch   ←→ core   Q quit", stdout);
+    fputs("  \033[K", stdout);
     fflush(stdout);
 }
 
@@ -497,7 +618,8 @@ static int launcher(RomSel *out) {
                 continue;
             RomSel *r = &roms[n++];
             snprintf(r->path, sizeof r->path, "%s/%s", dir, de->d_name);
-            snprintf(r->name, sizeof r->name, "%s", de->d_name);
+            snprintf(r->name, sizeof r->name, "%.*s",
+                     (int)sizeof r->name - 1, de->d_name);
             long len = 0;
             unsigned char *buf = load_file(r->path, &len);
             int det = buf ? detect_system(buf, len, r->path) : -1;
@@ -630,6 +752,7 @@ out:
 int main(int argc, char **argv) {
     Sys sys = SYS_NES;
     const char *rom_path = NULL;
+    char selected_path[512] = { 0 };
     int sys_forced = 0, headless = 0, frames_max = -1;
     const char *out_path = NULL;
 
@@ -656,7 +779,8 @@ int main(int argc, char **argv) {
         RomSel sel;
         if (launcher(&sel) != 0)
             return 0;              /* user quit the menu */
-        rom_path = sel.path;
+        snprintf(selected_path, sizeof selected_path, "%s", sel.path);
+        rom_path = selected_path;
         sys = sel.sys;
         sys_forced = 1;
     }

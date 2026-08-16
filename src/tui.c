@@ -13,6 +13,7 @@
 static struct termios g_saved;
 
 static void gfx_probe(Tui *t);
+static void kitty_delete_current(Tui *t);
 
 int tui_open(Tui *t) {
 struct termios raw;
@@ -43,6 +44,11 @@ struct termios raw;
         t->cols = 80;
         t->rows = 24;
     }
+    /* Kitty's query can provide the real cell size, but sixel-only and
+     * ordinary terminals still need a sane physical-pixel estimate for
+     * aspect-correct fit calculations. */
+    t->cellw = 8;
+    t->cellh = 16;
     t->needs_full_redraw = 1;
     t->clear_screen = 1;
     gfx_probe(t);
@@ -50,10 +56,8 @@ struct termios raw;
 }
 
 void tui_close(Tui *t) {
-    if (t->kitty_sent) {
-        fputs("\x1b_G a=c\x1b\\", stdout);   /* delete all placements */
-        t->kitty_sent = 0;
-    }
+    kitty_delete_current(t);
+    fputs("\x1b_G a=c\x1b\\", stdout);   /* delete any stale placements */
     free(t->kprev);
     t->kprev = NULL;
     free(t->prev);
@@ -85,7 +89,8 @@ static void gfx_probe(Tui *t) {
 
     char buf[480];
     size_t got = 0;
-    int seen1 = 0;
+    int kitty_answered = 0;
+    int kitty_ok = 0;
     struct pollfd p = { STDIN_FILENO, POLLIN, 0 };
 for (int i = 0; i < 10 && got + 2 < sizeof buf; i++) {
         if (poll(&p, 1, 24) > 0) {
@@ -94,11 +99,15 @@ for (int i = 0; i < 10 && got + 2 < sizeof buf; i++) {
                 got += (size_t)n;
         }
         buf[got] = '\0';
-        if (!seen1) {
-            if (strstr(buf, "i=1;OK"))
-                seen1 = 1;
-            else if (strstr(buf, "i=1;"))
-                return;             /* answered: it can't do kitty graphics */
+        if (!kitty_answered) {
+            if (strstr(buf, "i=1;OK")) {
+                kitty_answered = 1;
+                kitty_ok = 1;
+            } else if (strstr(buf, "i=1;")) {
+                /* Keep parsing the same burst: a sixel-capable terminal can
+                 * quite legitimately reject kitty and answer DA1 too. */
+                kitty_answered = 1;
+            }
         }
         if (strstr(buf, "i=2;OK")) {
             int vals[4] = { 0, 0, 0, 0 };
@@ -137,7 +146,7 @@ for (int i = 0; i < 10 && got + 2 < sizeof buf; i++) {
             }
         }
     }
-    if (!seen1)
+    if (!kitty_ok)
         return;                     /* no kitty reply at all */
     if (t->cellw <= 0 || t->cellh <= 0) {   /* old kitty without q=2 sizes */
         t->cellw = 8;
@@ -173,14 +182,23 @@ static void b64_append(char *o, int *n, const uint8_t *p, int len) {
     }
 }
 
-/* upload fb as RGB888 and place it at the top-left of the terminal.
+static void kitty_delete_current(Tui *t) {
+    if (!t->kitty_sent) return;
+    printf("\x1b_Ga=d,d=I,i=%d\x1b\\", t->kitty_id);
+    t->kitty_sent = 0;
+}
+
+/* upload fb as RGB888 and place it at the current image origin.
  * re-uploading the same image id replaces the previous placement. */
 static void kitty_send(Tui *t, const FBuf *fb, int disp_w, int disp_h) {
+    int cw = t->cellw > 0 ? t->cellw : 8;
+    int ch = t->cellh > 0 ? t->cellh : 16;
+    kitty_delete_current(t);
     t->kitty_id++;
-    t->kitty_sent = 1;
     const int npx = fb->w * fb->h;
     uint8_t *rgb = malloc((size_t)npx * 3);
     if (!rgb) return;
+    t->kitty_sent = 1;
     for (int i = 0; i < npx; i++) {
         uint32_t c = fb->px[i];
         rgb[i * 3] = (uint8_t)(c >> 16);
@@ -196,8 +214,11 @@ static void kitty_send(Tui *t, const FBuf *fb, int disp_w, int disp_h) {
         int pn;
         if (chunk == 0)
             pn = snprintf(emu, sizeof emu,
-                          "\x1b_G a=p,i=%d,q=2,f=24,s=%dx%d,c=1,r=1,m=%d;",
-                          t->kitty_id, disp_w, disp_h, more ? 1 : 0);
+                          "\x1b_G a=p,i=%d,q=2,f=24,s=%d,v=%d,c=%d,r=%d,m=%d;",
+                          t->kitty_id, fb->w, fb->h,
+                          (disp_w + cw - 1) / cw,
+                          (disp_h + ch - 1) / ch,
+                          more ? 1 : 0);
         else
             pn = snprintf(emu, sizeof emu, "\x1b_G m=%d;", more ? 1 : 0);
         b64_append(emu, &pn, rgb + off, take);
@@ -212,7 +233,8 @@ static void kitty_send(Tui *t, const FBuf *fb, int disp_w, int disp_h) {
         t->kprev = malloc((size_t)npx * 3);
         t->kprev_n = (uint32_t)npx;
     }
-    memcpy(t->kprev, rgb, (size_t)npx * 3);
+    if (t->kprev)
+        memcpy(t->kprev, rgb, (size_t)npx * 3);
     free(rgb);
 }
 
@@ -427,12 +449,14 @@ static void emit_cell(char *tmp, size_t n, int col, int row,
  * rows:    status footer
  */
 
-static void frame_top(Tui *t, const char *chip) {
+static void frame_top(Tui *t, const char *label, const char *color) {
     char b[8192];
     int n = 0;
     int used = 2;                              /* ╭ ─ */
+    int chip_cols = (int)strlen(label) + 4;     /* space + [label] + space */
     int tl = (int)strlen(t->title);
-    if (tl > t->cols - 18) tl = t->cols - 18;  /* keep the chips visible */
+    if (tl > t->cols - chip_cols - 8)           /* keep the chip visible */
+        tl = t->cols - chip_cols - 8;
     if (tl < 0) tl = 0;
     n += snprintf(b + n, sizeof b - n,
                   "\033[1;1H\033[0m\033[38;2;90;100;130m\xE2\x95\xAD\xE2\x94\x80"); /* ╭─ */
@@ -442,8 +466,9 @@ static void frame_top(Tui *t, const char *chip) {
                       tl, t->title);
         used += tl + 2;
     }
-    n += snprintf(b + n, sizeof b - n, "%s", chip);
-    used += (int)strlen(chip);
+    n += snprintf(b + n, sizeof b - n,
+                  " %s[%s] \033[38;2;90;100;130m", color, label);
+    used += chip_cols;
     while (used < t->cols - 1 && n + 3 < (int)sizeof b) {
         b[n++] = (char)0xE2; b[n++] = (char)0x94; b[n++] = (char)0x80; /* ─ */
         used++;
@@ -477,6 +502,7 @@ void tui_blit(Tui *t, const Cell *grid, int cols, int rows, const char *footer) 
     tui_resize(t);
 
     if (t->clear_screen) {
+        kitty_delete_current(t);
         fputs("\033[H\033[2J", stdout);
         t->clear_screen = 0;
     }
@@ -498,7 +524,7 @@ void tui_blit(Tui *t, const Cell *grid, int cols, int rows, const char *footer) 
 
     char tmp[96];
     if (t->needs_full_redraw) {
-        frame_top(t, " \033[38;2;150;165;190m[half-block]\033[38;2;90;100;130m");
+        frame_top(t, "half-block", "\033[38;2;150;165;190m");
         frame_bottom(t);
         for (int cy = 0; cy < rows; cy++) {
             int r = 2 + yoff + cy;
@@ -508,6 +534,8 @@ void tui_blit(Tui *t, const Cell *grid, int cols, int rows, const char *footer) 
                 const Cell *c = &grid[(size_t)cy * cols + cx];
                 emit_cell(tmp, sizeof tmp, cx + xoff, r, c->top, c->bot, t->truecolor);
                 fputs(tmp, stdout);
+                if (t->prev)
+                    t->prev[(size_t)cy * cols + cx] = *c;
             }
             frame_sides(t, r);
         }
@@ -525,7 +553,7 @@ void tui_blit(Tui *t, const Cell *grid, int cols, int rows, const char *footer) 
                 *b = *a;
             }
     }
-    char foot[384];
+    char foot[768];
     snprintf(foot, sizeof foot,
              "\033[%d;1H\033[0m\033[38;2;140;155;185m\033[48;2;16;16;28m%s  \033[K",
              t->rows, footer);
@@ -599,12 +627,13 @@ static void emit_quad(char *tmp, size_t n, int col, int row, const QuadCell *qc,
     tmp[pn] = '\0';
 }
 
-/* quadrant mode repaints fully every frame (the grid is at most half the
- * half-block grid's area); leaving it invalidates the text-mode diff */
+/* quadrant mode repaints fully every frame; leaving it invalidates the
+ * half-block diff because the two modes use different cell encodings. */
 void tui_blit_quadrant(Tui *t, const QuadCell *grid, int cols, int rows,
                        const char *footer) {
     tui_resize(t);
     if (t->clear_screen) {
+        kitty_delete_current(t);
         fputs("\033[H\033[2J", stdout);
         t->clear_screen = 0;
     }
@@ -615,7 +644,7 @@ void tui_blit_quadrant(Tui *t, const QuadCell *grid, int cols, int rows,
     if (ih < 1) ih = 1;
     int yoff = rows < ih ? (ih - rows) / 2 : 0;
     int xoff = 2 + (iw > cols ? (iw - cols) / 2 : 0);
-    frame_top(t, " \033[38;2;235;150;235m[quadrant]\033[38;2;90;100;130m");
+    frame_top(t, "quadrant", "\033[38;2;235;150;235m");
     frame_bottom(t);
     for (int cy = 0; cy < rows; cy++) {
         int r = 2 + yoff + cy;
@@ -628,7 +657,7 @@ void tui_blit_quadrant(Tui *t, const QuadCell *grid, int cols, int rows,
         }
         frame_sides(t, r);
     }
-    char foot[384];
+    char foot[768];
     snprintf(foot, sizeof foot,
              "\033[%d;1H\033[0m\033[38;2;140;155;185m\033[48;2;16;16;28m%s  \033[K",
              t->rows, footer);
@@ -642,26 +671,29 @@ void tui_blit_kitty(Tui *t, const FBuf *fb, int px_w, int px_h,
                     const char *footer) {
     tui_resize(t);
     if (t->clear_screen) {
+        kitty_delete_current(t);
         fputs("\033[H\033[2J", stdout);
         t->clear_screen = 0;
     }
     t->prev_cols = -1;
+    if (t->image_col < 0) t->image_col = 0;
+    if (t->image_row < 0) t->image_row = 0;
+    if (t->image_col >= t->cols) t->image_col = t->cols - 1;
+    if (t->image_row >= t->rows) t->image_row = t->rows - 1;
+    printf("\033[%d;%dH", t->image_row + 1, t->image_col + 1);
     kitty_send(t, fb, px_w, px_h);
-    int frow = (px_h + t->cellh - 1) / t->cellh + 1;
-    if (frow < 1) frow = 1;
-    if (frow > t->rows) frow = t->rows;
-    char foot[384];
+    char foot[768];
     snprintf(foot, sizeof foot,
              "\033[%d;1H\033[0m\033[38;2;140;155;185m\033[48;2;16;16;28m%s  \033[K",
-             frow, footer);
+             t->rows, footer);
     fputs(foot, stdout);
     fflush(stdout);
 }
 
 /* ---- sixel ---- */
 
-/* DEC sixel raster, uploaded at native source resolution; the terminal
- * scales it onto its own pixel grid. DCS "q" carries a palette and then
+/* DEC sixel raster, uploaded at the computed fit resolution. DCS "q" carries
+ * a palette and then
  * one band per sixel row: each character is one pixel column of six rows
  * (char = 63 + a bit per lit row). A band is drawn in horizontal slices
  * where the 6-row color vector is constant; within a slice every distinct
@@ -669,10 +701,16 @@ void tui_blit_kitty(Tui *t, const FBuf *fb, int px_w, int px_h,
 void tui_blit_sixel(Tui *t, const FBuf *fb, int pxw, int pxh, const char *footer) {
     tui_resize(t);
     if (t->clear_screen) {
+        kitty_delete_current(t);
         fputs("\033[H\033[2J", stdout);
         t->clear_screen = 0;
     }
     t->prev_cols = -1;
+    if (t->image_col < 0) t->image_col = 0;
+    if (t->image_row < 0) t->image_row = 0;
+    if (t->image_col >= t->cols) t->image_col = t->cols - 1;
+    if (t->image_row >= t->rows) t->image_row = t->rows - 1;
+    printf("\033[%d;%dH", t->image_row + 1, t->image_col + 1);
 
     /* sorted palette of distinct frame colors, capped at 256 */
     uint32_t pal[256];
@@ -699,6 +737,7 @@ void tui_blit_sixel(Tui *t, const FBuf *fb, int pxw, int pxh, const char *footer
 
     int bands = (pxh + 5) / 6;
     fputs("\x1bPq", stdout);        /* DCS + sixel introducer */
+    printf("\"1;1;%d;%d", pxw, pxh); /* raster size for exact placement */
     for (int i = 0; i < np; i++)    /* palette in 0..100 units */
         printf("#P%d;%d;%d;%d", i,
                (int)(((pal[i] >> 16) & 0xFF) * 100 / 255),
@@ -715,6 +754,10 @@ void tui_blit_sixel(Tui *t, const FBuf *fb, int pxw, int pxh, const char *footer
         for (int x = 0; x < pxw; x++) {
             int sx = (int)(((long)(x + 1) * fb->w - 1) / pxw);
             for (int r = 0; r < 6; r++) {
+                if (y0 + r >= pxh) {
+                    vec[x * 6 + r] = 0;
+                    continue;
+                }
                 int sy = (int)(((long)(y0 + r + 1) * fb->h - 1) / pxh);
                 if (sy < 0) sy = 0;
                 if (sy >= fb->h) sy = fb->h - 1;
@@ -787,13 +830,10 @@ void tui_blit_sixel(Tui *t, const FBuf *fb, int pxw, int pxh, const char *footer
     free(vec);
     fputs("\x1b\\", stdout);        /* ST: leave sixel mode */
 
-    int frow = (pxh + t->cellh - 1) / t->cellh + 1;
-    if (frow < 1) frow = 1;
-    if (frow > t->rows) frow = t->rows;
-    char foot[384];
+    char foot[768];
     snprintf(foot, sizeof foot,
              "\033[%d;1H\033[0m\033[38;2;140;155;185m\033[48;2;16;16;28m%s  \033[K",
-             frow, footer);
+             t->rows, footer);
     fputs(foot, stdout);
     fflush(stdout);
 }

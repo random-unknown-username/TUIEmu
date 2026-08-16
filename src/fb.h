@@ -16,8 +16,9 @@ typedef struct {
     uint32_t top, bot;
 } Cell;
 
-/* one quadrant cell: one of the ▖▗▘▝▀▄▌▐█ glyphs, 2 cols x 2 rows of
- * truecolor sub-pixels */
+/* one quadrant cell: one of the ▖▗▘▝▀▄▌▐█ glyphs, with four truecolor
+ * sub-pixels. The framebuffer mapper can downsample or nearest-neighbour
+ * upscale those sub-pixels to fit the terminal. */
 typedef struct {
     uint32_t tl, tr, bl, br;
 } QuadCell;

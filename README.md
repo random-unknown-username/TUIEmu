@@ -18,7 +18,12 @@
 
 ngl i always wanted to play roborun on my way to class but i only ever had a terminal open. so instead of buying anything, i built this: a NES + Game Boy emulator that renders straight to ur terminal. no GPU, no windows, just escape codes and block glyphs.
 
-it auto-detects the console from the rom file (or u can force it with `nes`/`gb`), and the whole UI stays in the terminal - framed playfield, status footer with ur current mode, toast popups when u switch stuff around.
+it auto-detects the console from the rom file (or u can force it with `nes`/`gb`), and the whole UI stays in the terminal - framed playfield, a cartridge launcher, status footer with ur current mode, and toast popups when u switch stuff around.
+
+fit is aspect-correct for both consoles and uses the terminal's available
+resolution instead of hard-capping the text renderer to a tiny thumbnail.
+Pixel art is sampled with crisp nearest-neighbour bands when the terminal is
+large enough to upscale it.
 
 ## Build
 
@@ -68,10 +73,10 @@ on startup it pings the terminal (kitty q=1/q=2 + DA1) and auto-skips whatever u
 
 ## Modes
 
-- `half-block` - the baseline, 1x2 px per cell
-- `quadrant` - 2x2 truecolor, sharp edges
-- `kitty` - literal pixels, only if ur terminal speaks kitty
-- `sixel` - DEC raster
+- `half-block` - the baseline, one source column and two source rows per cell
+- `quadrant` - 2x2 truecolor sub-quadrants for sharper adjacent colours
+- `kitty` - literal pixels, centered and aspect-correct, only if ur terminal speaks kitty
+- `sixel` - DEC raster, centered and aspect-correct
 
 cycle with M. unsupported ones just get skipped.
 

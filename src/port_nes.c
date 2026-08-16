@@ -37,7 +37,7 @@ void nes_frame(nes_t *nes) {
 }
 
 /* host helpers */
-void nes_host_bind_fb(nes_t *nes, FBuf *fb) { nes_fb = fb; }
+void nes_host_bind_fb(nes_t *nes, FBuf *fb) { (void)nes; nes_fb = fb; }
 void nes_host_frame(nes_t *nes) {
     nes->nes_quit = 0;
     nes_run(nes); /* runs exactly one frame: nes_frame() sets quit */

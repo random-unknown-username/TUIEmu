@@ -43,27 +43,40 @@ static uint32_t region_mode(const uint32_t *px, int fw,
          | (uint32_t)(sb[best] / cnt[best]);
 }
 
+/* Map one output sample band to a source interval.  The old renderer used
+ * integer floor bounds directly, which made a larger-than-native terminal
+ * grid produce empty (black) bands.  Ceil the far edge and clamp it to at
+ * least one source pixel so nearest-neighbour upscaling remains crisp. */
+static uint32_t sample_band(const FBuf *f, int x, int xdst, int y, int ydst) {
+    int x0 = (int)((long)x * f->w / xdst);
+    int x1 = (int)(((long)(x + 1) * f->w + xdst - 1) / xdst);
+    int y0 = (int)((long)y * f->h / ydst);
+    int y1 = (int)(((long)(y + 1) * f->h + ydst - 1) / ydst);
+
+    if (x0 < 0) x0 = 0;
+    if (y0 < 0) y0 = 0;
+    if (x0 >= f->w) x0 = f->w - 1;
+    if (y0 >= f->h) y0 = f->h - 1;
+    if (x1 <= x0) x1 = x0 + 1;
+    if (y1 <= y0) y1 = y0 + 1;
+    if (x1 > f->w) x1 = f->w;
+    if (y1 > f->h) y1 = f->h;
+    return region_mode(f->px, f->w, x0, x1, y0, y1);
+}
+
 void fb_clear(FBuf *f, uint32_t c) {
     for (int i = 0; i < f->w * f->h; i++) f->px[i] = c;
 }
 
 void fb_downscale(const FBuf *f, Cell *grid, int cw, int ch) {
     for (int cy = 0; cy < ch; cy++) {
-        int y0 = (cy * f->h) / ch;
-        int y1 = ((cy + 1) * f->h) / ch;
-        int ymid = (y0 + y1) / 2;
-        if (ymid <= y0)        /* cell is taller than the source: pixel lives
-                                * in the top half so it stays visible (fg) */
-            ymid = y1;
         for (int cx = 0; cx < cw; cx++) {
-            int x0 = (cx * f->w) / cw;
-            int x1 = ((cx + 1) * f->w) / cw;
-            int xmid = (x0 + x1) / 2;
-            if (xmid <= x0)
-                xmid = x1;
             Cell *out = &grid[cy * cw + cx];
-            out->top = region_mode(f->px, f->w, x0, x1, y0, ymid);
-            out->bot = region_mode(f->px, f->w, x0, x1, ymid, y1);
+            /* A half-block cell is one source pixel wide by two source
+             * pixels tall at native scale.  Express the two halves as a
+             * 2*ch vertical sample grid; this also makes integer zooms work. */
+            out->top = sample_band(f, cx, cw, cy * 2, ch * 2);
+            out->bot = sample_band(f, cx, cw, cy * 2 + 1, ch * 2);
         }
     }
 }
@@ -74,22 +87,13 @@ void fb_downscale(const FBuf *f, Cell *grid, int cw, int ch) {
  * punching a black hole. */
 void fb_quadrant(const FBuf *f, QuadCell *grid, int cw, int ch) {
     for (int cy = 0; cy < ch; cy++) {
-        int y0 = (cy * f->h) / ch;
-        int y1 = ((cy + 1) * f->h) / ch;
-        if (y1 <= y0) y1 = y0 + 1;
-        int ymid = y0 + (y1 - y0) / 2;
-        if (ymid <= y0) ymid = y0 + 1;
         for (int cx = 0; cx < cw; cx++) {
-            int x0 = (cx * f->w) / cw;
-            int x1 = ((cx + 1) * f->w) / cw;
-            if (x1 <= x0) x1 = x0 + 1;
-            int xmid = x0 + (x1 - x0) / 2;
-            if (xmid <= x0) xmid = x0 + 1;
             QuadCell *qc = &grid[cy * cw + cx];
-            qc->tl = region_mode(f->px, f->w, x0, xmid, y0, ymid);
-            qc->tr = region_mode(f->px, f->w, xmid, x1, y0, ymid);
-            qc->bl = region_mode(f->px, f->w, x0, xmid, ymid, y1);
-            qc->br = region_mode(f->px, f->w, xmid, x1, ymid, y1);
+            /* Quadrant cells expose a 2* cw by 2* ch sample grid. */
+            qc->tl = sample_band(f, cx * 2, cw * 2, cy * 2, ch * 2);
+            qc->tr = sample_band(f, cx * 2 + 1, cw * 2, cy * 2, ch * 2);
+            qc->bl = sample_band(f, cx * 2, cw * 2, cy * 2 + 1, ch * 2);
+            qc->br = sample_band(f, cx * 2 + 1, cw * 2, cy * 2 + 1, ch * 2);
             if (!qc->tl) qc->tl = qc->tr ? qc->tr : (qc->bl ? qc->bl : qc->br);
             if (!qc->tr) qc->tr = qc->tl ? qc->tl : (qc->br ? qc->br : qc->bl);
             if (!qc->bl) qc->bl = qc->br ? qc->br : (qc->tl ? qc->tl : qc->tr);
